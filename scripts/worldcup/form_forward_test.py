@@ -63,8 +63,8 @@ def _client():
 
 
 def _upcoming(get, key):
-    evs = get(f"/api/events/?league={WC_LEAGUE_ID}&limit=200", key).get("results") or []
-    return [e for e in evs if str(e.get("status")) == "notstarted"]
+    from bsd_client import get_all_events
+    return get_all_events(key, league=WC_LEAGUE_ID, status="notstarted")
 
 
 def cmd_predict() -> None:

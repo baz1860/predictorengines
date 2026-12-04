@@ -1,4 +1,4 @@
-"""BSD (Bzzoiro Sports Data) API client.
+"""BSD (Bzzoiro Sports Data) API client — v2 only.
 
 Free football data — no rate limits, no credit card required.
 Register at https://sports.bzzoiro.com/register/ to get a key.
@@ -6,12 +6,27 @@ Register at https://sports.bzzoiro.com/register/ to get a key.
 Authentication: Authorization: Token YOUR_API_KEY (header on every request)
 Base URL:       https://sports.bzzoiro.com
 
-Key endpoints
--------------
-GET /api/events/           Paginated list of matches (all leagues).
-                           Embeds odds, unavailable players, and (when
-                           available) confirmed lineups.
-GET /api/events/{id}/      Single match with full detail.
+The v1 football API (/api/events/, /api/player-stats/, /api/leagues/...) was
+retired by BSD and now answers HTTP 410 Gone. Everything here talks to
+/api/v2/. Event IDs and player IDs are the SAME in both generations (verified
+2026-12-04 against cached v1 payloads), so fixture_id / player_id keys stored
+in our data carry over unchanged.
+
+v2 splits what v1 embedded in one event payload into sub-resources:
+
+  /api/v2/events/                 list (league_id only, no league name/odds)
+  /api/v2/events/{id}/            detail (same shape as a list item)
+  /api/v2/events/{id}/stats/      team stats, shotmap, xG
+  /api/v2/events/{id}/lineups/    confirmed/predicted XI + unavailable_players
+  /api/v2/events/{id}/odds/       consensus odds (v1's top-level odds_*)
+  /api/v2/events/{id}/player-stats/  per-player stats (v1 /api/player-stats/)
+  /api/v2/leagues/                league catalogue (id -> name, country)
+
+``get_all_events`` / ``get_event`` / ``get_all_player_stats`` reassemble the
+v1-shaped payloads the engines were written against, so callers keep reading
+``league``, ``odds_home``, ``unavailable_players``, ``lineups`` and
+``live_stats``. Sub-resources cost one request per event, so list callers opt
+in with ``include=`` and can drop irrelevant events first with ``where=``.
 
 Shared pagination convention (all BSD list endpoints):
   ?limit=200&offset=0  ->  {"count": N, "next": "...", "results": [...]}
@@ -23,9 +38,13 @@ OpenAPI:     https://sports.bzzoiro.com/api/schema/
 from __future__ import annotations
 
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable
 
 BSD_BASE = "https://sports.bzzoiro.com"
 _DEFAULT_LIMIT = 200          # BSD max page size
@@ -34,6 +53,30 @@ _STATUS_ALIASES = {
     "upcoming": "notstarted", "scheduled": "notstarted", "ns": "notstarted",
     "finished": "finished", "ft": "finished", "live": "inprogress",
 }
+_RETRIES = 3                  # on HTTP 429 only
+_ENRICH_WORKERS = 4           # concurrent sub-resource requests per list call
+
+# v1 /api/events/ silently defaulted to "the next 7 days" when no date or
+# season filter was passed, and several callers rely on that window. v2 has
+# NO default window (status=notstarted alone returns ~9k fixtures out to
+# 2028), so the v1 default is reproduced explicitly here.
+_V1_DEFAULT_WINDOW_DAYS = 7
+_V1_TO_V2_FILTERS = {"league": "league_id", "season": "season_id",
+                     "team": "team_name"}
+_V1_ONLY_FILTERS = {"full", "tz"}
+
+EVENT_INCLUDES = ("odds", "lineups", "stats", "venue")
+
+
+class BSDNotEntitled(RuntimeError):
+    """HTTP 403 ``bookmakers_not_entitled``: the key lacks the paid tier.
+
+    Since the v2 migration BSD serves per-bookmaker odds
+    (/events/{id}/odds/comparison/, /odds/best/) only to "Football Unlimited"
+    keys. This is a plan problem, not a transient one, so callers that loop
+    over events must re-raise it rather than skip the event — otherwise an
+    unentitled key silently produces zero odds snapshots forever.
+    """
 
 
 def _get(path: str, api_key: str, **params) -> Any:
@@ -55,54 +98,30 @@ def _get(path: str, api_key: str, **params) -> Any:
             "Accept": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(
-            f"BSD HTTP {exc.code} for {path}: {exc.reason}"
-        ) from exc
-
-
-def get_events_page(api_key: str, **params) -> dict:
-    """Return one page of events.
-
-    Useful params (all optional):
-      status   — "notstarted" | "inprogress" | "finished"
-      date     — "YYYY-MM-DD"  (filter by match date)
-      league   — BSD league id (int/str) if known
-      limit    — items per page (default 200, max 200)
-      offset   — items to skip (default 0)
-    """
-    return _get("/api/events/", api_key, **params)
-
-
-def get_all_events(api_key: str, **filters) -> list[dict]:
-    """Fetch ALL pages of /api/events/ matching *filters*.
-
-    De-duplicates by BSD event ``id`` so double-fetches are safe.
-    """
-    results: list[dict] = []
-    if isinstance(filters.get("status"), str):
-        raw_status = filters["status"].lower()
-        filters["status"] = _STATUS_ALIASES.get(raw_status, raw_status)
-    seen: set[int | str] = set()
-    limit = int(filters.pop("limit", _DEFAULT_LIMIT))
-    offset = 0
-
-    while True:
-        page = get_events_page(api_key, limit=limit, offset=offset, **filters)
-        batch = page.get("results") or []
-        for item in batch:
-            eid = item.get("id")
-            if eid not in seen:
-                seen.add(eid)
-                results.append(item)
-        if not page.get("next") or not batch:
-            break
-        offset += limit
-
-    return results
+    for attempt in range(_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < _RETRIES:
+                try:
+                    wait = float(exc.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    wait = 0.0
+                time.sleep(max(wait, 2.0 ** attempt))
+                continue
+            if exc.code == 403:
+                try:
+                    body = json.loads(exc.read() or b"{}")
+                except (ValueError, OSError):
+                    body = {}
+                if body.get("code") == "bookmakers_not_entitled":
+                    raise BSDNotEntitled(
+                        f"BSD 403 for {path}: {body.get('detail')}"
+                    ) from exc
+            raise RuntimeError(
+                f"BSD HTTP {exc.code} for {path}: {exc.reason}"
+            ) from exc
 
 
 # ── BSD v2 spatial/event feed ────────────────────────────────────────────────
@@ -110,9 +129,8 @@ def get_all_events(api_key: str, **filters) -> list[dict]:
 def get_v2_events_page(api_key: str, **params) -> dict:
     """Return one page from BSD's v2 event index.
 
-    The v2 feed uses ``league_id`` and carries stable numeric event IDs for
-    the richer shotmap/lineup endpoints.  It is kept separate from the older
-    ``/api/events/`` client because the two feeds use different filter names.
+    Raw v2 shape and v2 filter names (``league_id``, ``season_id``, ...).
+    Most callers want ``get_all_events``, which returns the v1 shape.
     """
     return _get("/api/v2/events/", api_key, **params)
 
@@ -184,46 +202,308 @@ def get_all_v2_leagues(api_key: str) -> list[dict]:
     return results
 
 
-def get_event(api_key: str, event_id: int | str) -> dict:
-    """Single event by BSD id — includes full lineups and stats when available."""
-    return _get(f"/api/events/{event_id}/", api_key)
+# ── v1-shaped views over v2 ─────────────────────────────────────────────────
+
+_LEAGUES: dict[str, dict[int, dict]] = {}
+_VENUES: dict[tuple[str, int], dict] = {}
 
 
-def get_player_stats_page(api_key: str, **params) -> dict:
-    """Return one page from BSD's per-match player-statistics endpoint.
+def _is_404(exc: Exception) -> bool:
+    return "HTTP 404" in str(exc)
 
-    The endpoint is deliberately kept separate from event detail: lineup rows
-    describe who was selected, while player-stats rows contain minutes, rating,
-    xG/xA and on-ball/defensive actions.
+
+def _league(api_key: str, league_id) -> dict:
+    """{"id", "name", "country", "current_season"} for a v2 league id, cached.
+
+    v2 events carry only ``league_id``; v1 embedded this object as ``league``
+    and every engine maps competitions from its ``name`` (exact match, see
+    club_soccer/competitions.py). v2 league names are identical to v1's.
     """
-    return _get("/api/player-stats/", api_key, **params)
+    try:
+        lid = int(league_id)
+    except (TypeError, ValueError):
+        return {}
+    cat = _LEAGUES.get(api_key)
+    if cat is None:
+        cat = {int(lg["id"]): lg for lg in get_all_v2_leagues(api_key)
+               if lg.get("id") is not None}
+        _LEAGUES[api_key] = cat
+    if lid not in cat:
+        try:      # inactive leagues can be missing from the catalogue listing
+            cat[lid] = _get(f"/api/v2/leagues/{lid}/", api_key)
+        except RuntimeError as exc:
+            if not _is_404(exc):
+                raise
+            cat[lid] = {"id": lid}
+    lg = cat[lid]
+    return {k: lg.get(k) for k in ("id", "name", "country", "current_season")
+            if k in lg}
 
 
-def get_all_player_stats(api_key: str, **filters) -> list[dict]:
-    """Fetch all paginated player-stat rows matching *filters*.
+def _venue(api_key: str, venue_id) -> dict:
+    try:
+        vid = int(venue_id)
+    except (TypeError, ValueError):
+        return {}
+    key = (api_key, vid)
+    if key not in _VENUES:
+        try:
+            _VENUES[key] = _get(f"/api/v2/venues/{vid}/", api_key)
+        except RuntimeError as exc:
+            if not _is_404(exc):
+                raise
+            _VENUES[key] = {}
+    return _VENUES[key]
 
-    Typical filters are ``event=<bsd_event_id>`` or ``player=<player_id>``.
+
+def _as_v1_event(api_key: str, ev: dict) -> dict:
+    """Add the v1 fields that v2 moved behind ids, without a per-event call."""
+    out = dict(ev)
+    out["league"] = _league(api_key, ev.get("league_id"))
+    out["season"] = {"id": ev.get("season_id")} if ev.get("season_id") else None
+    weather = ev.get("weather") if isinstance(ev.get("weather"), dict) else {}
+    out.setdefault("temperature_c", weather.get("temperature_c"))
+    out.setdefault("wind_speed", weather.get("wind_speed"))
+    out.setdefault("weather_code", weather.get("code"))
+    for side in ("home", "away"):
+        out.setdefault(f"{side}_team_obj", {"id": ev.get(f"{side}_team_id"),
+                                            "name": ev.get(f"{side}_team")})
+    return out
+
+
+# v2 /events/{id}/odds/ consensus key -> v1 top-level field
+_ODDS_V2_TO_V1 = {
+    "home_win": "odds_home", "draw": "odds_draw", "away_win": "odds_away",
+    "over_15_goals": "odds_over_15", "over_25_goals": "odds_over_25",
+    "over_35_goals": "odds_over_35", "under_15_goals": "odds_under_15",
+    "under_25_goals": "odds_under_25", "under_35_goals": "odds_under_35",
+    "btts_yes": "odds_btts_yes", "btts_no": "odds_btts_no",
+}
+
+
+def _attach_odds(api_key: str, ev: dict) -> None:
+    try:
+        odds = (_get(f"/api/v2/events/{ev['id']}/odds/", api_key) or {}).get("odds")
+    except RuntimeError as exc:
+        if not _is_404(exc):
+            raise
+        odds = None
+    odds = odds if isinstance(odds, dict) else {}
+    for v2_key, v1_key in _ODDS_V2_TO_V1.items():
+        ev[v1_key] = odds.get(v2_key)
+
+
+def _attach_lineups(api_key: str, ev: dict) -> None:
+    """v1 ``lineups`` (confirmed XI only) and ``unavailable_players``.
+
+    v1 never embedded AI-predicted lineups in the event (they lived at the
+    separate /api/predicted-lineup/), so only ``confirmed`` populates
+    ``lineups`` here; ``lineup_status`` records which state v2 reported.
     """
-    results: list[dict] = []
-    limit = int(filters.pop("limit", _DEFAULT_LIMIT))
-    offset = 0
-    while True:
-        page = get_player_stats_page(api_key, limit=limit, offset=offset, **filters)
-        batch = page.get("results") or []
-        results.extend(batch)
-        if not page.get("next") or not batch:
-            break
-        offset += limit
-    return results
+    try:
+        lu = get_v2_event_lineups(api_key, ev["id"]) or {}
+    except RuntimeError as exc:
+        if not _is_404(exc):
+            raise
+        lu = {}
+    status = lu.get("lineup_status") or "unavailable"
+    ev["lineup_status"] = status
+    sides = lu.get("lineups") if isinstance(lu.get("lineups"), dict) else {}
+    ev["lineups"] = ({side: dict(sides.get(side) or {}) for side in ("home", "away")}
+                     if status == "confirmed" else {})
+    unavailable = (lu.get("unavailable_players")
+                   if isinstance(lu.get("unavailable_players"), dict) else {})
+    ev["unavailable_players"] = {side: list(unavailable.get(side) or [])
+                                 for side in ("home", "away")}
+
+
+def _attach_stats(api_key: str, ev: dict) -> None:
+    """v1 ``live_stats`` and ``actual_*_xg``.
+
+    v2 side stats carry TWO xG numbers: ``expected_goals`` and
+    ``xg.actual``. v1's ``live_stats.expected_goals`` equals v2's
+    ``xg.actual`` (event 9971: v1 1.12, v2 xg.actual 1.12, v2
+    expected_goals 1.59), so ``expected_goals`` is overwritten with
+    ``xg.actual`` — and left empty when BSD flags it as its own geometric
+    estimate, which v1 never fed into the fixture table.
+    """
+    try:
+        st = get_v2_event_stats(api_key, ev["id"]) or {}
+    except RuntimeError as exc:
+        if not _is_404(exc):
+            raise
+        st = {}
+    stats = st.get("stats") if isinstance(st.get("stats"), dict) else {}
+    live: dict[str, dict] = {}
+    for side in ("home", "away"):
+        side_stats = dict(stats.get(side) or {})
+        xg = side_stats.get("xg") if isinstance(side_stats.get("xg"), dict) else {}
+        actual = None if xg.get("estimated") else xg.get("actual")
+        side_stats["expected_goals"] = actual
+        live[side] = side_stats
+        ev[f"actual_{side}_xg"] = actual
+    ev["live_stats"] = live if any(live.values()) else {}
+    ev["xg_estimated"] = st.get("xg_estimated")
+
+
+def _attach_venue(api_key: str, ev: dict) -> None:
+    ev["venue"] = _venue(api_key, ev.get("venue_id"))
+
+
+_ATTACH = {"odds": _attach_odds, "lineups": _attach_lineups,
+           "stats": _attach_stats, "venue": _attach_venue}
+
+
+def _enrich(api_key: str, events: list[dict], include: Iterable[str]) -> None:
+    include = tuple(include or ())
+    unknown = set(include) - set(EVENT_INCLUDES)
+    if unknown:
+        raise ValueError(f"unknown include(s) {sorted(unknown)}; "
+                         f"choose from {EVENT_INCLUDES}")
+    if not include or not events:
+        return
+
+    def _one(ev: dict) -> None:
+        for name in include:
+            _ATTACH[name](api_key, ev)
+
+    with ThreadPoolExecutor(max_workers=_ENRICH_WORKERS) as pool:
+        list(pool.map(_one, events))
+
+
+def enrich_events(api_key: str, events: list[dict],
+                  include: Iterable[str]) -> list[dict]:
+    """Attach v2 sub-resources to v1-shaped events IN PLACE (and return them).
+
+    For callers that fetched a broad event index once and only need odds or
+    lineups for a slice of it (club_soccer/season.py's daily run).
+    """
+    _enrich(api_key, events, include)
+    return events
+
+
+def _v2_filters(filters: dict) -> dict:
+    """Translate v1 filter names to v2 and restore v1's default 7-day window."""
+    out: dict = {}
+    for key, value in filters.items():
+        if value is None or key in _V1_ONLY_FILTERS:
+            continue
+        out[_V1_TO_V2_FILTERS.get(key, key)] = value
+    if isinstance(out.get("status"), str):
+        raw = out["status"].lower()
+        out["status"] = _STATUS_ALIASES.get(raw, raw)
+    if not any(k in out for k in ("date_from", "date_to", "season_id")):
+        today = datetime.now(timezone.utc).date()
+        out["date_from"] = str(today)
+        out["date_to"] = str(today + timedelta(days=_V1_DEFAULT_WINDOW_DAYS))
+    return out
+
+
+def get_all_events(api_key: str, include: Iterable[str] = (),
+                   where: Callable[[dict], bool] | None = None,
+                   **filters) -> list[dict]:
+    """All v2 events matching *filters*, in the v1 payload shape.
+
+    filters  v1 or v2 names: status, date_from, date_to (date-only is a whole
+             UTC day, inclusive), league/league_id, season/season_id,
+             team/team_name, team_id. With no date or season filter the v1
+             default window (today .. today+7d) applies.
+    where    optional predicate on the v1-shaped event, applied BEFORE any
+             per-event sub-resource request — use it to skip leagues the
+             caller will discard anyway.
+    include  sub-resources to attach, each one request per event:
+             "odds" (odds_home ...), "lineups" (lineups,
+             unavailable_players), "stats" (live_stats), "venue".
+    """
+    events = [_as_v1_event(api_key, ev)
+              for ev in get_all_v2_events(api_key, **_v2_filters(filters))]
+    if where is not None:
+        events = [ev for ev in events if where(ev)]
+    _enrich(api_key, events, include)
+    return events
+
+
+def get_event(api_key: str, event_id: int | str,
+              include: Iterable[str] = EVENT_INCLUDES) -> dict:
+    """Single event by BSD id, in the v1 detail shape (league, odds, lineups,
+    unavailable_players, live_stats, venue). Event ids are shared with v1."""
+    ev = _as_v1_event(api_key, get_v2_event(api_key, event_id))
+    _enrich(api_key, [ev], include)
+    return ev
+
+
+def get_all_player_stats(api_key: str, event: int | str | None = None,
+                         **filters) -> list[dict]:
+    """Per-player stat rows for one event, in the v1 /api/player-stats/ shape.
+
+    v2 has no cross-event player-stats feed (BSD's migration note: use
+    /api/v2/events/{id}/player-stats/ or /api/v2/players/{id}/stats/), so
+    ``event`` is required. v2 rows carry ``player_id``/``team_id`` only; the
+    v1 ``player`` object (name, position, team) is rebuilt from the event's
+    lineups. The v2 stat-record ``id`` is renamed ``stat_id`` so it can never
+    be mistaken for a player id.
+    """
+    if event is None or filters:
+        raise ValueError("BSD v2 player stats are per event: pass event=<id> "
+                         f"only (got event={event!r}, filters={sorted(filters)})")
+    detail = get_v2_event(api_key, event)
+    payload = get_v2_event_player_stats(api_key, event) or {}
+    try:
+        lu = get_v2_event_lineups(api_key, event) or {}
+    except RuntimeError as exc:
+        if not _is_404(exc):
+            raise
+        lu = {}
+    people: dict[int, dict] = {}
+    sides = lu.get("lineups") if isinstance(lu.get("lineups"), dict) else {}
+    for side in ("home", "away"):
+        grp = sides.get(side) or {}
+        for p in (grp.get("players") or []) + (grp.get("substitutes") or []):
+            if p.get("id") is not None:
+                people[int(p["id"])] = p
+    teams = {detail.get("home_team_id"): detail.get("home_team"),
+             detail.get("away_team_id"): detail.get("away_team")}
+    event_obj = {k: detail.get(k) for k in
+                 ("id", "home_team", "away_team", "event_date",
+                  "home_score", "away_score")}
+    stat_rows = payload.get("player_stats") or []
+    for pid in {r.get("player_id") for r in stat_rows} - set(people):
+        if pid is None:
+            continue
+        try:      # in the match stats but not the lineup (rare): look it up
+            people[int(pid)] = _get(f"/api/v2/players/{int(pid)}/", api_key) or {}
+        except RuntimeError as exc:
+            if not _is_404(exc):
+                raise
+    rows: list[dict] = []
+    for raw in stat_rows:
+        row = {k: v for k, v in raw.items() if k != "id"}
+        row["stat_id"] = raw.get("id")
+        person = people.get(raw.get("player_id"), {})
+        row["event"] = event_obj
+        row["player"] = {
+            "id": raw.get("player_id"),
+            "name": person.get("name") or "",
+            "short_name": person.get("short_name") or "",
+            "position": person.get("position") or "",
+            "team": teams.get(raw.get("team_id")) or "",
+        }
+        rows.append(row)
+    return rows
 
 
 def get_standings(api_key: str, league_id: int | str, **params) -> dict:
-    """Return BSD's current standings payload for a league."""
-    return _get(f"/api/leagues/{league_id}/standings/", api_key, **params)
+    """Return BSD's standings payload for a league (current season default)."""
+    if "season" in params:
+        params["season_id"] = params.pop("season")
+    return _get(f"/api/v2/leagues/{league_id}/standings/", api_key, **params)
 
 
 def odds_comparison(api_key: str, event_id: int | str) -> dict:
     """Multi-bookmaker odds comparison for one event (v2 API).
+
+    Requires BSD's paid "Football Unlimited" tier; raises BSDNotEntitled
+    (HTTP 403 bookmakers_not_entitled) on a free key.
 
     Only populated close to kickoff (empirically: same-day for lower-profile
     leagues; "bookmakers_count": 0 / "markets": {} well in advance). Shape:
@@ -232,9 +512,9 @@ def odds_comparison(api_key: str, event_id: int | str) -> dict:
             "over_under_25": {"over@2.5": {...}, "under@2.5": {...}},
             ...
         }}
-    The top-level odds_* fields on /api/events/ list/detail responses are
-    NOT a multi-bookmaker list despite earlier assumptions — this endpoint
-    is the real source for bookmaker-level data.
+    The v1-shaped odds_* fields (``get_all_events(include=("odds",))``) are a
+    single consensus price, NOT a multi-bookmaker list — this endpoint is the
+    real source for bookmaker-level data.
     """
     return _get(f"/api/v2/events/{event_id}/odds/comparison/", api_key)
 

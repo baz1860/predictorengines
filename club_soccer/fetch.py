@@ -43,8 +43,8 @@ RAW = DATA / "bsd_cache"
 _FINISHED_STATUSES = {"finished", "ft", "aet", "pen"}
 _UPCOMING_STATUSES = {"notstarted", "upcoming", "scheduled", "ns"}
 
-# BSD's /api/events/ status filter only accepts these exact enum values
-# (notstarted|inprogress|finished|postponed|cancelled). Our CLI/callers use a
+# BSD's v2 /api/v2/events/ status filter only accepts exact enum values
+# (notstarted|inprogress|finished|postponed|cancelled|...). Our CLI/callers use a
 # looser vocabulary ("upcoming") for readability — translate before querying.
 _STATUS_TO_BSD = {
     "upcoming": "notstarted",
@@ -54,8 +54,8 @@ _STATUS_TO_BSD = {
     "ft": "finished",
 }
 
-# BSD's /api/events/ defaults to a rolling ~7-day window when no date_from/
-# date_to/season is given. To get a useful "current" fetch (recent results +
+# bsd_client.get_all_events applies v1's rolling ~7-day window when no
+# date_from/date_to/season is given. To get a useful "current" fetch (recent results +
 # real upcoming fixtures) we must always pass an explicit window.
 _DEFAULT_LOOKBACK_DAYS = 14   # re-pull recent results to catch late score/status corrections
 # Daily capture only needs the operational horizon. Existing distant fixtures
@@ -665,8 +665,8 @@ def _fetch_bsd_events(api_key: str, status: str | None = None,
                       date_to: str | None = None) -> list[dict]:
     """Fetch all BSD football events matching the given filters.
 
-    date_from/date_to should normally both be set: BSD's /api/events/
-    silently defaults to a rolling ~7-day window when neither is given.
+    date_from/date_to should normally both be set: bsd_client reproduces
+    v1's rolling ~7-day default window when neither is given.
     """
     RAW.mkdir(parents=True, exist_ok=True)
     kwargs: dict = {}

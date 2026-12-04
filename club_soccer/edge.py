@@ -677,7 +677,13 @@ def fetch_bsd_odds(api_key: str | None = None,
     # alias, but keep the wire value explicit here because a silent empty
     # response is worse than a visible fetch failure.
     if events is None:
-        events = get_all_events(key, status="notstarted")
+        # v2 serves odds per event, so drop unsurfaced leagues before paying
+        # one request each for them.
+        def _surfaced(ev: dict) -> bool:
+            comp = comp_from_bsd_league(bsd_league_name(ev))
+            return comp is not None and PS.is_surfaced(comp.name)
+        events = get_all_events(key, status="notstarted", include=("odds",),
+                                where=_surfaced)
     else:
         from .schema import normalize_status
         events = [
@@ -706,7 +712,7 @@ def fetch_bsd_odds(api_key: str | None = None,
         if hasattr(date, "date"):
             date = date.date()
 
-        # 1X2 odds (always embedded in BSD events)
+        # 1X2 consensus odds (v2 /events/{id}/odds/, attached as odds_*)
         odds_h = _decimal(ev.get("odds_home"))
         odds_d = _decimal(ev.get("odds_draw"))
         odds_a = _decimal(ev.get("odds_away"))
@@ -885,7 +891,10 @@ def fetch_player_adjustments(api_key: str | None = None,
             # BSD's status enum is notstarted|inprogress|finished|postponed|
             # cancelled — "upcoming" isn't a real value and silently matches 0
             # rows. BSD defaults to a near-term window when dates are omitted.
-            events = get_all_events(key, status="notstarted")
+            events = get_all_events(
+                key, status="notstarted", include=("odds", "lineups"),
+                where=lambda ev: comp_from_bsd_league(bsd_league_name(ev)) is not None,
+            )
         except Exception as exc:
             print(f"  player_adj: BSD fetch failed ({exc}), skipping.")
             return {}
@@ -947,9 +956,11 @@ def late_lineup_card(api_key: str | None = None, window_minutes: int = 90) -> li
 
     now = datetime.now(timezone.utc)
     try:
-        events = get_all_events(key, status="notstarted",
-                                date_from=str(now.date()),
-                                date_to=str(now.date() + pd.Timedelta(days=1)))
+        events = get_all_events(
+            key, status="notstarted", date_from=str(now.date()),
+            date_to=str(now.date() + pd.Timedelta(days=1)), include=("lineups",),
+            where=lambda ev: comp_from_bsd_league(bsd_league_name(ev)) is not None,
+        )
     except Exception as exc:
         print(f"  lineups: BSD fetch failed ({exc}) — skipped")
         return []

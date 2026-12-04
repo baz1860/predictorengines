@@ -427,8 +427,8 @@ class PlayerFeatureStore:
         Only fetches event detail for events that aren't already in the
         shared bsd_cache/ directory (used by seed_real.py).
 
-        BSD's /api/events/ silently defaults to a ~7-day forward window when
-        no date_from/date_to is given (see club_soccer/fetch.py), so a plain
+        bsd_client.get_all_events reproduces v1's ~7-day FORWARD default
+        window when no date_from/date_to is given, so a plain
         status="finished" query returns nothing outside a live match week —
         always pass an explicit lookback window.
 
@@ -677,7 +677,8 @@ class PlayerFeatureStore:
 
     def _ingest_player_stats(self, rows: list[dict], home: str, away: str,
                              date: str, event_id: str | int) -> None:
-        """Ingest canonical rows from GET /api/player-stats/."""
+        """Ingest rows from bsd_client.get_all_player_stats (v1 row shape,
+        served from v2 /api/v2/events/{id}/player-stats/)."""
         for row in rows:
             player = row.get("player") if isinstance(row.get("player"), dict) else {}
             team = str(player.get("team") or row.get("team") or "")
@@ -1082,7 +1083,9 @@ def pull_absences(api_key: str, days_ahead: int = 14,
         try:
             events = get_all_events(
                 api_key, status="notstarted", date_from=str(today),
-                date_to=str(today + timedelta(days=days_ahead))
+                date_to=str(today + timedelta(days=days_ahead)),
+                include=("lineups",),
+                where=lambda ev: comp_from_bsd_league(bsd_league_name(ev)) is not None,
             )
         except Exception as exc:
             print(f"  pull_absences: BSD fetch failed ({exc}) — skipped")

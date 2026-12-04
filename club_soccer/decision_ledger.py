@@ -321,7 +321,7 @@ def record(api_key: str | None = None, verbose: bool = True,
     from .club_identity import canonical_name
     from .competitions import comp_from_bsd_league
     from .fetch import bsd_league_name
-    from .snapshot_odds import odds_comparison
+    from .snapshot_odds import BSDNotEntitled, odds_comparison
     from .strategy_contract import STRATEGY_VERSION, manifest_hash
 
     key = api_key or get_key("bsd", env="BSD_API_KEY")
@@ -430,6 +430,8 @@ def record(api_key: str | None = None, verbose: bool = True,
         if cmp is None:
             try:
                 cmp = odds_comparison(key, fid)
+            except BSDNotEntitled:
+                raise
             except Exception:
                 continue
             if odds_cache is not None:
@@ -619,7 +621,7 @@ def capture_closing(api_key: str | None = None, verbose: bool = True) -> int:
     from api_keys import get_key
     from bsd_client import get_all_events
 
-    from .snapshot_odds import odds_comparison
+    from .snapshot_odds import BSDNotEntitled, odds_comparison
 
     key = api_key or get_key("bsd", env="BSD_API_KEY")
     if not key:
@@ -658,6 +660,8 @@ def capture_closing(api_key: str | None = None, verbose: bool = True) -> int:
             continue
         try:
             cmp = odds_comparison(key, fid)
+        except BSDNotEntitled:
+            raise
         except Exception:
             continue
         markets = (cmp.get("markets") or {}) if isinstance(cmp, dict) else {}

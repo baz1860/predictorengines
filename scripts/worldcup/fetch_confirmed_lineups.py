@@ -95,7 +95,7 @@ def main() -> None:
     args = ap.parse_args()
 
     from api_keys import get_key
-    from bsd_client import _get
+    from bsd_client import get_event
     key = get_key("bsd", env="BSD_API_KEY")
     if not key:
         sys.exit("no BSD key (set BSD_API_KEY).")
@@ -106,7 +106,7 @@ def main() -> None:
     skipped_unconfirmed = 0
     for eid in range(args.lo, args.hi + 1):
         try:
-            ev = _get(f"/api/events/{eid}/", key)
+            ev = get_event(key, eid, include=("lineups",))
         except Exception:  # noqa: BLE001
             continue
         lg = ev.get("league") or {}

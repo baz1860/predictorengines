@@ -29,10 +29,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pandas as pd
@@ -46,7 +44,6 @@ from international import timeutil as TU                      # noqa: E402
 from international.store import (FixtureStore, RawObservation,  # noqa: E402
                                  RawStore, SCHEDULED)
 
-BSD_BASE = "https://sports.bzzoiro.com"
 WINDOW_START, WINDOW_END = "2026-09-21", "2026-10-06"
 
 
@@ -124,14 +121,6 @@ def last_poll_times(store) -> dict:
         return {}
     ts = TU.series_to_utc(df.snapshot_at)
     return df.assign(_ts=ts).groupby("fixture_id")._ts.max().to_dict()
-
-
-def _get(path: str, key: str, timeout: int = 25):
-    req = urllib.request.Request(
-        BSD_BASE + path,
-        headers={"Authorization": f"Token {key}", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
 
 
 def main() -> None:
@@ -249,6 +238,7 @@ def main() -> None:
         return
 
     from api_keys import get_key
+    from bsd_client import get_event
     key = get_key("bsd", env="BSD_API_KEY")
     if not key:
         sys.exit("no BSD API key")
@@ -261,9 +251,14 @@ def main() -> None:
         fixture = f.to_dict()
         eid = fixture.get("provider_event_id")
         try:
-            detail = _get(f"/api/events/{eid}/", key)
-            compare = _get(f"/api/odds/?event={eid}", key)
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # v1 /api/events/ and /api/odds/ were retired (HTTP 410). The v2
+            # per-bookmaker comparison needs BSD's paid tier, so only the
+            # free consensus price is polled; parse_bsd_inline records it
+            # under the synthetic "bsd_implied" book, as before.
+            detail = get_event(key, eid, include=("odds",))
+            compare: dict = {}
+        except (urllib.error.URLError, TimeoutError, ValueError,
+                RuntimeError) as exc:
             rows.append(O.record_absence(fixture, status=O.FETCH_FAILED))
             failed += 1
             print(f"  FAIL {fixture['home_team']} v {fixture['away_team']}: "
