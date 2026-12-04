@@ -32,7 +32,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from api_keys import get_key
-from bsd_client import get_all_events, league_name as bsd_league_name, odds_comparison
+from bsd_client import (BSDNotEntitled, get_all_events,
+                        league_name as bsd_league_name, odds_comparison)
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
@@ -185,6 +186,8 @@ def build_snapshot_rows(api_key: str, days_ahead: int = SNAPSHOT_HORIZON_DAYS,
         if cmp is None:
             try:
                 cmp = odds_comparison(api_key, eid)
+            except BSDNotEntitled:
+                raise
             except Exception:
                 continue
             if odds_cache is not None:

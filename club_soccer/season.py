@@ -135,6 +135,29 @@ def _rebuild_squads_and_transfers(store: PF.PlayerFeatureStore) -> None:
     print(f"   {len(squads)} squad rows, {len(transfers)} detected transfer(s)")
 
 
+# pull_absences' default horizon; pricing (CARD_HORIZON_DAYS) sits inside it.
+DETAIL_HORIZON_DAYS = 14
+
+
+def _attach_upcoming_detail(api_key: str, events: list[dict]) -> int:
+    """Attach odds and lineups/unavailable players to near-term events.
+
+    BSD v1 embedded these in every event of the daily index; v2 serves them
+    per event (/api/v2/events/{id}/odds/ and /lineups/). Absences, player
+    adjustments and BSD odds all read them from the shared event dicts, so
+    attach them once, in place, for the events those steps can use: inside
+    the absences horizon and in a competition we map.
+    """
+    from bsd_client import enrich_events, league_name
+    window = _events_within(events, DETAIL_HORIZON_DAYS) or []
+    ours = [ev for ev in window
+            if F.comp_from_bsd_league(league_name(ev)) is not None]
+    enrich_events(api_key, ours, ("odds", "lineups"))
+    print(f"   attached odds + lineups to {len(ours)} of {len(events)} "
+          f"upcoming event(s)")
+    return len(ours)
+
+
 def run_network_steps(api_key: str) -> tuple[list[dict], dict[str, dict]]:
     """Run network capture once and share its responses between consumers."""
     today = datetime.now(timezone.utc).date()
@@ -156,6 +179,8 @@ def run_network_steps(api_key: str) -> tuple[list[dict], dict[str, dict]]:
         ev for ev in all_events
         if F.schema.normalize_status(ev.get("status")) == "NOT"
     ]
+    _step("Attach BSD v2 odds + lineups", _attach_upcoming_detail,
+          api_key, upcoming_events)
     _step("Pull absences", PF.pull_absences, api_key, events=upcoming_events)
     store = PF.PlayerFeatureStore().load()
     n = _step("Refresh player cache from bsd_cache", store.refresh_from_cache)

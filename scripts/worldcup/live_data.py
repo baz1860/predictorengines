@@ -652,11 +652,12 @@ def _bsd_statuses_for_mode(mode: str) -> list[str]:
 def _fetch_bsd_events(api_key: str, mode: str) -> list[dict]:
     events: list[dict] = []
     for status in _bsd_statuses_for_mode(mode):
-        events += get_all_events(api_key, status=status)
+        events += get_all_events(api_key, status=status,
+                                 include=("lineups", "venue"))
     # Some BSD deployments ignore or rename status filters. A no-filter fetch is
     # still safe because downstream parsing keeps only World Cup events.
     if not events:
-        events = get_all_events(api_key)
+        events = get_all_events(api_key, include=("lineups", "venue"))
     return events
 
 
