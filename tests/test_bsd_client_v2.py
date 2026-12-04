@@ -202,17 +202,3 @@ def test_other_403s_stay_generic(monkeypatch):
     with pytest.raises(RuntimeError) as info:
         B.get_v2_event("k", 1)
     assert not isinstance(info.value, B.BSDNotEntitled)
-
-
-def test_snapshot_does_not_swallow_entitlement_failure(monkeypatch):
-    from club_soccer import snapshot_odds as SO
-
-    def denied(*a, **k):
-        raise B.BSDNotEntitled("requires Football Unlimited")
-    monkeypatch.setattr(SO, "odds_comparison", denied)
-    ko = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-    events = [{"id": 1, "status": "notstarted", "event_date": ko,
-               "league": {"name": "Premier League"},
-               "home_team": "Arsenal", "away_team": "Leeds"}]
-    with pytest.raises(B.BSDNotEntitled):
-        SO.build_snapshot_rows("k", events=events, odds_cache={})

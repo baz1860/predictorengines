@@ -97,10 +97,10 @@ IDENTITY_EXCLUSION_FIELDS = [
 # ── closing snapshot (self-sourced CLV reference) ──────────────────────────
 # fd.co.uk only carries closing odds for the top European leagues, so every
 # rest-of-world fixture we capture (K League, MLS, Brazil, …) settled with NO
-# CLV and could never open the gate. We already pull multi-book odds from BSD at
-# decision time, and BSD's odds_comparison is best-populated close to kickoff —
-# so a second snapshot in the final minutes before kickoff gives a de-vigged
-# consensus CLOSE for EVERY league BSD prices, at zero extra dependency.
+# CLV and could never open the gate. We already pull multi-book odds at
+# decision time (The Odds API via odds_api; BSD's comparison endpoint until it
+# became paid-only), so a second snapshot in the final minutes before kickoff
+# gives a de-vigged consensus CLOSE for every league that source prices.
 CLOSING = RUNTIME / "closing_ledger.csv"
 RAW_CLOSING = RUNTIME / "closing_market_ledger_v2.csv"
 SETTLEMENT_CLV_V2 = RUNTIME / "settlement_clv_v2.csv"
@@ -321,7 +321,7 @@ def record(api_key: str | None = None, verbose: bool = True,
     from .club_identity import canonical_name
     from .competitions import comp_from_bsd_league
     from .fetch import bsd_league_name
-    from .snapshot_odds import BSDNotEntitled, odds_comparison
+    from .odds_api import OddsApiBudget, OddsApiUnavailable, comparison_for
     from .strategy_contract import STRATEGY_VERSION, manifest_hash
 
     key = api_key or get_key("bsd", env="BSD_API_KEY")
@@ -429,9 +429,13 @@ def record(api_key: str | None = None, verbose: bool = True,
         cmp = odds_cache.get(cache_key) if odds_cache is not None else None
         if cmp is None:
             try:
-                cmp = odds_comparison(key, fid)
-            except BSDNotEntitled:
+                cmp = comparison_for(ev, comp.name, country=comp.country)
+            except OddsApiUnavailable:
                 raise
+            except OddsApiBudget as exc:
+                if verbose:
+                    print(f"  decision_ledger: stopped early — {exc}")
+                break
             except Exception:
                 continue
             if odds_cache is not None:
@@ -621,7 +625,9 @@ def capture_closing(api_key: str | None = None, verbose: bool = True) -> int:
     from api_keys import get_key
     from bsd_client import get_all_events
 
-    from .snapshot_odds import BSDNotEntitled, odds_comparison
+    from .competitions import comp_from_bsd_league
+    from .fetch import bsd_league_name
+    from .odds_api import OddsApiBudget, OddsApiUnavailable, comparison_for
 
     key = api_key or get_key("bsd", env="BSD_API_KEY")
     if not key:
@@ -658,10 +664,17 @@ def capture_closing(api_key: str | None = None, verbose: bool = True) -> int:
             continue
         if not (CLOSE_MIN_LEAD <= lead <= CLOSE_MAX_LEAD):
             continue
+        comp = comp_from_bsd_league(bsd_league_name(ev))
+        if comp is None:
+            continue
         try:
-            cmp = odds_comparison(key, fid)
-        except BSDNotEntitled:
+            cmp = comparison_for(ev, comp.name, country=comp.country)
+        except OddsApiUnavailable:
             raise
+        except OddsApiBudget as exc:
+            if verbose:
+                print(f"  decision_ledger: closing capture stopped — {exc}")
+            break
         except Exception:
             continue
         markets = (cmp.get("markets") or {}) if isinstance(cmp, dict) else {}
@@ -684,7 +697,7 @@ def capture_closing(api_key: str | None = None, verbose: bool = True) -> int:
                     "provider_fixture_id": str(fid),
                     "close_ts": now.isoformat(),
                     "market": market,
-                    "source": "bsd_odds_comparison",
+                    "source": cmp.get("source") or "bsd_odds_comparison",
                     "book": item["book"],
                     "odds_json": json.dumps(item["odds"], sort_keys=True,
                                              separators=(",", ":")),
@@ -755,6 +768,19 @@ def _match_result(d: dict,
     return best[1:] if best else None
 
 
+# Raw closing rows carry the provider that quoted them; settlement labels the
+# close by it. BSD-sourced history keeps its original label.
+_CLOSE_SOURCE_LABEL = {"bsd_odds_comparison": "bsd_complete_market",
+                       "the_odds_api": "odds_api_complete_market"}
+
+
+def _close_source(rows: list[dict]) -> str:
+    labels = {_CLOSE_SOURCE_LABEL.get(str(r.get("source") or "bsd_odds_comparison"),
+                                      str(r.get("source")))
+              for r in rows}
+    return labels.pop() if len(labels) == 1 else "mixed_complete_market"
+
+
 def _raw_close_summary(fid: str, market: str, side: str, decision_book: str,
                        rows: list[dict]) -> dict | None:
     """Derive auditable same-book price CLV inputs and power-consensus fair p."""
@@ -789,7 +815,7 @@ def _raw_close_summary(fid: str, market: str, side: str, decision_book: str,
         "n_complete_books": len(probabilities),
         "same_book_odds": same_book_odds,
         "close_book": decision_book if same_book_odds else "",
-        "source": "bsd_complete_market",
+        "source": _close_source(matches),
     }
 
 

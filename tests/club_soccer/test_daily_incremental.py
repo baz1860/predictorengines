@@ -228,11 +228,12 @@ def test_far_odds_events_are_not_polled_again_every_day(tmp_path, monkeypatch):
     monkeypatch.setattr(SO, "POLL_STATE", tmp_path / "poll.json")
     monkeypatch.setattr(
         competitions, "comp_from_bsd_league",
-        lambda _name: type("Comp", (), {"name": "Premier League"})(),
+        lambda _name: type("Comp", (), {"name": "Premier League",
+                                         "country": "England"})(),
     )
     calls = []
     monkeypatch.setattr(
-        SO, "odds_comparison", lambda *_a, **_k: calls.append(1) or {}
+        SO, "comparison_for", lambda *_a, **_k: calls.append(1) or {}
     )
     future = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=10)
     events = [{
