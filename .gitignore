@@ -247,6 +247,9 @@ club_soccer/data/cache_retention_state.json
 # Launchd writes operational logs here on the Mac mini.
 /logs/
 club_soccer/data/odds_poll_state.json
+# The Odds API per-competition response cache + credit accounting.
+club_soccer/data/odds_api_cache/
+club_soccer/data/odds_api_usage.json
 club_soccer/data/transfers_bsd.sqlite3*
 # Resumable transfer-import staging lives outside the Syncthing data folder,
 # but is still local runtime state rather than source.

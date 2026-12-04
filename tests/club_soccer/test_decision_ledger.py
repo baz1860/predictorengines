@@ -127,7 +127,7 @@ def test_a_decision_without_settlement_is_not_a_bet(ledger):
     assert DL.settled_bets() == []
 
 
-def test_capture_closing_snapshots_the_bsd_consensus(ledger, monkeypatch):
+def test_capture_closing_snapshots_the_book_consensus(ledger, monkeypatch):
     """The near-kickoff pass stores a de-vigged CONSENSUS close for a fixture we
     have a decision on, so a league fd.co.uk never covers still earns a CLV
     reference."""
@@ -136,7 +136,7 @@ def test_capture_closing_snapshots_the_bsd_consensus(ledger, monkeypatch):
     import api_keys
     import bsd_client
 
-    from club_soccer import snapshot_odds as SO
+    from club_soccer import odds_api as OA
 
     DL._append(DL.DECISIONS, DL.DECISION_FIELDS, [_decision(
         provider_fixture_id="500", market="1x2", side="home")])
@@ -145,8 +145,10 @@ def test_capture_closing_snapshots_the_bsd_consensus(ledger, monkeypatch):
     ko = (now + timedelta(minutes=10)).isoformat()          # inside [1, 20] window
     monkeypatch.setattr(api_keys, "get_key", lambda *a, **k: "KEY")
     monkeypatch.setattr(bsd_client, "get_all_events",
-                        lambda *a, **k: [{"id": "500", "event_date": ko}])
-    monkeypatch.setattr(SO, "odds_comparison", lambda *a, **k: {"markets": {"1x2": {
+                        lambda *a, **k: [{"id": "500", "event_date": ko,
+                                          "league": {"name": "Premier League"}}])
+    monkeypatch.setattr(OA, "comparison_for", lambda *a, **k: {
+        "source": "the_odds_api", "markets": {"1x2": {
         "HOME": {"bookmakers": {"A": {"decimal_odds": 2.00}, "B": {"decimal_odds": 2.10}}},
         "DRAW": {"bookmakers": {"A": {"decimal_odds": 3.40}, "B": {"decimal_odds": 3.30}}},
         "AWAY": {"bookmakers": {"A": {"decimal_odds": 3.80}, "B": {"decimal_odds": 3.70}}},
@@ -160,6 +162,7 @@ def test_capture_closing_snapshots_the_bsd_consensus(ledger, monkeypatch):
     assert 0.45 < float(rows["home"]["p_close_devig"]) < 0.52
     raw = DL.load_raw_closing()
     assert len(raw) == 2
+    assert {r["source"] for r in raw} == {"the_odds_api"}
     assert all(r["schema_version"] == DL.CLV_SCHEMA_VERSION for r in raw)
     # idempotent: a second pass adds nothing
     assert DL.capture_closing(api_key="KEY", verbose=False) == 0

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""P6.1 — daily multi-bookmaker odds snapshots from BSD.
+"""P6.1 — daily multi-bookmaker odds snapshots.
 
-For each upcoming BSD event in our competitions, reads the multi-bookmaker
-odds comparison (bsd_client.odds_comparison — only populated close to
-kickoff; empty well in advance, which is fine, this is meant to run daily)
-and appends to data/odds_history_club.csv:
+For each upcoming BSD event in our competitions, reads per-bookmaker odds
+from The Odds API (odds_api.comparison_for — BSD's own comparison endpoint
+became paid-only with its v2 API) and appends to data/odds_history_club.csv:
     snapshot_time (UTC ISO), match_date, competition, home, away,
     market (1x2|total25), side, odds_median, n_books, disp
 
@@ -14,7 +13,8 @@ together before taking the cross-bookmaker std — so `disp` reflects
 disagreement in fair probability, not just raw price spread).
 
 Dedupe: at most one snapshot per (event, market, side) per 6 hours.
-Run from season.py; BSD is free so 2x/day is fine.
+Run from season.py. The Odds API is credit-metered: odds_api caches one
+response per competition and stops at its budget, reported in the summary.
 """
 from __future__ import annotations
 
@@ -32,8 +32,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from api_keys import get_key
-from bsd_client import (BSDNotEntitled, get_all_events,
-                        league_name as bsd_league_name, odds_comparison)
+from bsd_client import get_all_events, league_name as bsd_league_name
+from .odds_api import OddsApiBudget, OddsApiUnavailable, comparison_for
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
@@ -146,6 +146,7 @@ def build_snapshot_rows(api_key: str, days_ahead: int = SNAPSHOT_HORIZON_DAYS,
     rows: list[dict] = []
     n_with_odds = 0
     n_polled = 0
+    budget_note = ""
     poll_state = _load_poll_state()
     live_ids = {str(ev.get("id")) for ev in events if ev.get("id") is not None}
     poll_state = {eid: stamp for eid, stamp in poll_state.items() if eid in live_ids}
@@ -185,9 +186,12 @@ def build_snapshot_rows(api_key: str, days_ahead: int = SNAPSHOT_HORIZON_DAYS,
         cmp = odds_cache.get(cache_key) if odds_cache is not None else None
         if cmp is None:
             try:
-                cmp = odds_comparison(api_key, eid)
-            except BSDNotEntitled:
+                cmp = comparison_for(ev, comp.name, country=comp.country)
+            except OddsApiUnavailable:
                 raise
+            except OddsApiBudget as exc:
+                budget_note = f"; stopped early: {exc}"
+                break
             except Exception:
                 continue
             if odds_cache is not None:
@@ -224,7 +228,7 @@ def build_snapshot_rows(api_key: str, days_ahead: int = SNAPSHOT_HORIZON_DAYS,
     if verbose:
         print(f"  snapshot_odds: {n_with_odds} events with live odds "
               f"({n_polled} polled of {len(events)} upcoming), "
-              f"{len(rows)} side-rows")
+              f"{len(rows)} side-rows{budget_note}")
     return rows
 
 
